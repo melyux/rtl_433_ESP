@@ -194,7 +194,7 @@ static int ambientweather_whx_decode(r_device *decoder, bitbuffer_t *bitbuffer)
         // no preamble detected, move to the next row
         if (start_pos == bitbuffer->bits_per_row[row])
             continue; // DECODE_ABORT_EARLY
-        decoder_logf(decoder, 1, __func__, "WH31E/WH31B/WH40 detected, buffer is %u bits length", bitbuffer->bits_per_row[row]);
+        decoder_logf(decoder, 1, __func__, "WN20/WH31E/WH31B/WH40/WS68 detected, buffer is %u bits length", bitbuffer->bits_per_row[row]);
 
         // remove preamble, keep whole payload
         bitbuffer_extract_bytes(bitbuffer, row, start_pos + 24, b, 18 * 8);
@@ -361,8 +361,79 @@ static int ambientweather_whx_decode(r_device *decoder, bitbuffer_t *bitbuffer)
             events++;
         }
 
+        else if (msg_type == 0x20) {
+            // EcoWitt WN20 Rain Gauge (tipping bucket)
+            // - Transmits every 48 seconds, except every 10 seconds for the first 5 transmissions
+            // - YY ?? IIII BB RRRR ?? XX AA (10 bytes)
+            //    - YY is a fixed Type Code of 0x20
+            //    - ?? is unknown, only seen fixed 0x00 so far
+            //    - IIII is a device ID (on a sticker underneath the device in hexadecimal)
+            //    - BB is total battery voltage (unit of 20 mV = 0.02 V)
+            //    - RRRR is the rain bucket measurement (unit of 0.1mm) since last battery replacement
+            //        Device seems to keep an internal tally of 19 per tip, and then integer divides it
+            //        by 6 to get the reported value (because it counts as 3, 6, 9, 12, 15, 19 [not 18]).
+            //        However we also observed it counting as if the per-tip tally were 25 and the
+            //        division were 8, so...
+            //    - ?? is unknown, perhaps flags, but only seen fixed 0x04 so far
+            //    - XX is CRC-8, poly 0x31, init 0x00, over bytes 0–8
+            //    - AA is SUM-8, over bytes 0–8
+
+            uint8_t c_crc = crc8(b, 9, 0x31, 0x00);   // include CRC byte (b[8]) -> remainder should be 0
+            if (c_crc) {
+                decoder_log(decoder, 1, __func__, "WN20 bad CRC");
+                continue;
+            }
+            uint8_t c_sum = add_bytes(b, 9) - b[9];   // sum of bytes 0..8 should equal b[9]
+            if (c_sum) {
+                decoder_log(decoder, 1, __func__, "WN20 bad SUM");
+                continue;
+            }
+
+            int id          = (b[2] << 8) | b[3];
+            int battery_mV  = b[4] * 20;            // battery voltage (reported in 20 mV = 0.02 V steps)
+            int rain_dmm    = (b[5] << 8) | b[6];   // monotonic total counter representing multiples of 0.1mm (1 decimillimeter)
+            double rain_mm  = rain_dmm * 0.1;
+            int flags1      = b[1];                 // observed only 0x00 so far
+            int flags7      = b[7];                 // observed only 0x04 so far
+
+            char id_hex[5]; // 4 chars + 1 NUL terminator
+            snprintf(id_hex, sizeof(id_hex), "%04X", id);
+
+            char flags1_hex[3];
+            snprintf(flags1_hex, sizeof(flags1_hex), "%02x", flags1);
+
+            char flags7_hex[3];
+            snprintf(flags7_hex, sizeof(flags7_hex), "%02x", flags7);
+
+            char raw_hex[3*10]; // "AA BB ... JJ" => 29 + NUL, so 30 is safe
+            snprintf(raw_hex, sizeof(raw_hex),
+                     "%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                     b[0], b[1], b[2], b[3], b[4],
+                     b[5], b[6], b[7], b[8], b[9]);
+
+            /* clang-format off */
+            data_t *data = data_make(
+                    "model",        "",                             DATA_STRING,    "EcoWitt-WN20",
+                    "id",           "ID",                           DATA_INT,       id,
+                    "id_hex",       "ID (hexadecimal)",             DATA_STRING,    id_hex,
+                    "rain_dmm",     "Rainfall (decimillimeters)",   DATA_INT,       rain_dmm,
+                    "rain_mm",      "Rainfall (mm)",                DATA_FORMAT,    "%.1f mm", DATA_DOUBLE, rain_mm,
+                    "battery_mV",   "Battery Voltage (millivolts)", DATA_INT,       battery_mV,
+
+                    "flags1",       "",                             DATA_STRING,    flags1_hex,
+                    "flags7",       "",                             DATA_STRING,    flags7_hex,
+                    "raw",          "Raw bytes",                    DATA_STRING,    raw_hex,
+
+                    "mic",          "Integrity",                    DATA_STRING,    "CRC",
+                    NULL);
+            /* clang-format on */
+
+            decoder_output_data(decoder, data);
+            events++;
+        }
+
         else {
-            decoder_logf(decoder, 1, __func__, "unknown message type %02x (expected 0x30/0x40/0x68)", msg_type);
+            decoder_logf(decoder, 1, __func__, "unknown message type %02x (expected 0x20/0x30/0x40/0x68)", msg_type);
         }
     }
     return events;
@@ -389,7 +460,7 @@ static char const *const output_fields[] = {
 };
 
 r_device const ambientweather_wh31e = {
-        .name        = "Ambient Weather WH31E Thermo-Hygrometer Sensor, EcoWitt WH40 rain gauge, WS68 weather station",
+        .name        = "Ambient Weather WH31E Thermo-Hygrometer Sensor, EcoWitt WN20/WH40 rain gauge, WS68 weather station",
         .modulation  = FSK_PULSE_PCM,
         .short_width = 56,
         .long_width  = 56,
